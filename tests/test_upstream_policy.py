@@ -181,3 +181,47 @@ class ToolDownloadRetryTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PublishedPatchRequirementsTests(unittest.TestCase):
+    def test_exact_release_tag_is_used_when_metadata_is_not_attached(self):
+        from src import patch_requirements
+
+        url = patch_requirements.metadata_url(
+            {"tag_name": "v3.12.0-dev.7", "assets": []},
+            {"user": "crimera", "repo": "piko", "tag": "latest"},
+        )
+        self.assertEqual(
+            url, "https://raw.githubusercontent.com/crimera/piko/refs/tags/v3.12.0-dev.7/patches-list.json"
+        )
+
+    def test_wrong_apk_code_is_rejected_before_trying_another_provider(self):
+        from src import apk_metadata
+
+        package = "org.telegram.messenger"
+        metadata = {"patches": [{"default": True, "compatiblePackages": [
+            {"packageName": package, "targets": [
+                {"version": "12.10.1", "versionCodes": {"ARM64_V8A": 70382}}
+            ]}
+        ]}]}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            config = root / "apps" / "apkmirror" / "telegram.json"
+            config.parent.mkdir(parents=True)
+            config.write_text(json.dumps({"package": package}))
+            bundle = root / "patches.mpp"
+            stock = root / "stock.apk"
+            stock.touch()
+            with patch.object(downloader, "Path", side_effect=lambda *args: root.joinpath(*args)), \
+                    patch.dict(downloader._release_requirements, {bundle: metadata}), \
+                    patch.object(utils, "get_supported_versions", return_value=None), \
+                    patch.object(downloader.apkmirror, "get_download_link", return_value="url") as lookup, \
+                    patch.object(downloader, "download_resource", return_value=stock), \
+                    patch.object(apk_metadata, "read_manifest_metadata", return_value={
+                        "package": package, "version_code": "70381"
+                    }):
+                result = downloader.download_platform("telegram", "apkmirror", "cli.jar", str(bundle))
+            self.assertEqual(result, (None, None, []))
+            self.assertEqual(lookup.call_args.args[0], "12.10.1")
+            self.assertEqual(lookup.call_args.args[2]["version_codes"], {"70382"})
+            self.assertFalse(stock.exists())
