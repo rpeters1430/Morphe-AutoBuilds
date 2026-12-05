@@ -7,6 +7,11 @@ from src import session
 
 base_url = "https://www.apkmirror.com"
 _blocked_by_cloudflare = False
+# Trawl fails the same way for every page once it has failed in a job; skip it
+# afterwards so each candidate version doesn't spend ~20s on it again.
+_trawl_failed = False
+_CHALLENGE_MARKERS = ("attention required", "just a moment", "verify you are human",
+                      "cf-turnstile", "cf-chl-")
 
 
 class ApkMirrorBlocked(RuntimeError):
@@ -29,6 +34,56 @@ def _app_slug_candidates(config: dict) -> list[str]:
     return list(dict.fromkeys(slug for slug in candidates if slug))
 
 
+def _adopt_browser_identity(cookies: dict, user_agent: str | None) -> None:
+    """Reuse a solved challenge for later page and APK requests.
+
+    Cloudflare binds its clearance cookie to the browser's User-Agent, so both
+    have to move onto the shared session together.
+    """
+    for name, value in cookies.items():
+        session.cookies.set(name, value, domain=".apkmirror.com")
+    if user_agent:
+        session.headers["User-Agent"] = user_agent
+
+
+def _via_trawl(url):
+    global _trawl_failed
+    if _trawl_failed:
+        return None
+    try:
+        from src import trawl
+
+        rendered = trawl.fetch(url)
+    except Exception as exc:
+        logging.debug("APKMirror Trawl fallback failed: %s", exc)
+        rendered = None
+    if not rendered:
+        _trawl_failed = True
+        return None
+    _adopt_browser_identity(rendered.cookies, rendered.user_agent)
+    logging.info("APKMirror page obtained through Trawl")
+    return rendered
+
+
+def _via_flaresolverr(url):
+    try:
+        from src import flaresolverr
+
+        solved = flaresolverr.solve(url)
+    except Exception as exc:
+        logging.debug("APKMirror FlareSolverr fallback failed: %s", exc)
+        return None
+    html = (solved or {}).get("html") or ""
+    if not html or any(marker in html[:5000].lower() for marker in _CHALLENGE_MARKERS):
+        return None
+    _adopt_browser_identity(solved.get("cookies") or {}, solved.get("user_agent"))
+    logging.info("APKMirror page obtained through FlareSolverr")
+    return flaresolverr.FlareSolverrResponse(
+        solved.get("url") or url, html, solved.get("cookies") or {},
+        status_code=int(solved.get("status") or 200),
+    )
+
+
 def _cf_get(url, **kwargs):
     """Reuse the CI browser identity and render each challenged page as needed."""
     global _blocked_by_cloudflare
@@ -40,26 +95,16 @@ def _cf_get(url, **kwargs):
     if response.status_code == 403:
         body = response.text[:2000].lower()
         if response.headers.get("cf-mitigated") == "challenge" or "cloudflare" in body:
-            # CI jobs provide Trawl, the same browser-rendering service used by
-            # rvb.  It supplies ordinary page HTML/cookies; if it is absent or
-            # cannot obtain a page, preserve the existing provider fallback.
-            try:
-                from src import trawl
-
-                rendered = trawl.fetch(url)
-                if rendered:
-                    for name, value in rendered.cookies.items():
-                        session.cookies.set(name, value, domain=".apkmirror.com")
-                    if rendered.user_agent:
-                        session.headers["User-Agent"] = rendered.user_agent
-                    logging.info("APKMirror page obtained through the CI browser service")
-                    return rendered
-            except Exception as exc:
-                logging.debug("APKMirror browser-service fallback failed: %s", exc)
+            # CI jobs run Trawl and FlareSolverr as browser services. Either
+            # one can solve the challenge; when neither is present or both
+            # fail, keep the existing fallback to the next download provider.
+            rendered = _via_trawl(url) or _via_flaresolverr(url)
+            if rendered:
+                return rendered
             _blocked_by_cloudflare = True
             logging.warning(
-                "APKMirror's Cloudflare challenge could not be resolved by Trawl; "
-                "trying another download provider."
+                "APKMirror's Cloudflare challenge could not be resolved by Trawl "
+                "or FlareSolverr; trying another download provider."
             )
             raise ApkMirrorBlocked("APKMirror Cloudflare challenge")
     return response
