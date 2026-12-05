@@ -36,6 +36,7 @@ import importlib
 import subprocess
 import traceback
 from pathlib import Path
+from functools import lru_cache
 from typing import Dict, List, Tuple, Optional
 
 logging.basicConfig(
@@ -188,7 +189,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 # filename-version parser (kept in one place so the two always agree).
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from src import utils as provider_utils
+from src import patch_requirements, utils as provider_utils
 from src import build_config
 from record_build import extract_version_from_filename
 
@@ -552,6 +553,7 @@ def get_source_signature(source: str,
 _recommended_version_cache: Dict[tuple, str] = {}
 
 
+@lru_cache(maxsize=256)
 def _download_release_asset_json(asset_url: str) -> Optional[dict]:
     """Fetch a patch-list asset URL and parse it as JSON. Best-effort."""
     try:
@@ -573,48 +575,10 @@ def _pick_recommended_target(patches_json: dict, package_name: str,
     patches that support them, preferring non-experimental targets unless
     experimental versions were requested. Break ties by version, as before.
 
-    If no non-experimental default-patch target exists, fall back to targets of
-    any kind (some packages only have experimental targets), then to ''.
+    Return an empty string when no eligible version is listed.
     """
-    patches = patches_json.get("patches") if isinstance(patches_json, dict) else None
-    if not isinstance(patches, list):
-        return ""
-
-    stable_coverage: Dict[str, int] = {}
-    any_coverage: Dict[str, int] = {}
-
-    for patch in patches:
-        if not isinstance(patch, dict) or not patch.get("default", True):
-            continue
-        patch_any_versions = set()
-        patch_stable_versions = set()
-        for pkg in patch.get("compatiblePackages") or []:
-            if not isinstance(pkg, dict):
-                continue
-            if (pkg.get("packageName") or "") != package_name:
-                continue
-            for tgt in pkg.get("targets") or []:
-                if not isinstance(tgt, dict):
-                    continue
-                ver = (tgt.get("version") or "").strip()
-                if not ver:
-                    continue
-                patch_any_versions.add(ver)
-                if tgt.get("isExperimental") is False:
-                    patch_stable_versions.add(ver)
-        for ver in patch_any_versions:
-            any_coverage[ver] = any_coverage.get(ver, 0) + 1
-        for ver in patch_stable_versions:
-            stable_coverage[ver] = stable_coverage.get(ver, 0) + 1
-
-    coverage = any_coverage if include_experimental else stable_coverage
-    if not coverage:
-        coverage = any_coverage
-    if not coverage:
-        return ""
-    return max(coverage, key=lambda version: (
-        coverage[version], provider_utils.normalize_version(version)
-    ))
+    versions = patch_requirements.targets(patches_json, package_name, include_experimental)
+    return next(iter(versions), "")
 
 
 def fetch_recommended_version(app_name: str, source: str, settings: Optional[dict] = None) -> str:
@@ -644,16 +608,13 @@ def fetch_recommended_version(app_name: str, source: str, settings: Optional[dic
     config, _platform = load_app_config(app_name)
     package = (config or {}).get("package") or ""
 
-    # Only github sources expose a downloadable patches-list asset we can parse
-    # here. Bundle sources already get a content-based signature; their
-    # recommended version is whatever the bundle pins, so we leave them to the
-    # store-latest fallback. GitLab/Codeberg likewise fall through.
+    # Reuse GitHub release data already fetched for source signatures.
     if package:
         src_data = _load_source_entries(source, patches_channel, cli_channel)
 
         if isinstance(src_data, list):
             for entry in src_data:
-                if not isinstance(entry, dict):
+                if not isinstance(entry, dict) or build_config.is_cli_entry(entry):
                     continue
                 if (entry.get("provider") or "github").lower() != "github":
                     continue
@@ -666,16 +627,7 @@ def fetch_recommended_version(app_name: str, source: str, settings: Optional[dic
                 rel = _fetch_github_release_dict(user, repo, entry.get("tag", "latest"))
                 if not rel:
                     continue
-                # The patches asset: .json (human/machine list) or .mpp/.jar.
-                # We only parse the .json form; .mpp/.jar are opaque here.
-                patch_asset_url = ""
-                for a in rel.get("assets") or []:
-                    if not isinstance(a, dict):
-                        continue
-                    name = (a.get("name") or "").lower()
-                    if name.endswith(".json") and ("patch" in name or "list" in name):
-                        patch_asset_url = a.get("browser_download_url") or ""
-                        break
+                patch_asset_url = patch_requirements.metadata_url(rel, entry)
                 if not patch_asset_url:
                     continue
                 pj = _download_release_asset_json(patch_asset_url)
@@ -1019,10 +971,8 @@ def plan_incremental(full_matrix: List[dict], old_manifest: Optional[dict],
             # selection so the planner can only ever flag a rebuild whose result
             # would actually differ from the APK already shipped.
             #
-            # IMPORTANT: If the recommended probe returns empty (which happens
-            # for ALL Morphe-ecosystem sources — they publish .mpp binaries, not
-            # .json patch-lists), we do NOT fall back to the store's latest
-            # version.  The store's latest is NOT what the builder ships; the
+            # If the patch author does not publish usable metadata here, we
+            # do not fall back to the store's latest version.  The store's latest is NOT what the builder ships; the
             # builder ships whatever `java -jar cli list-versions` recommends,
             # which is embedded in the .mpp and cannot be read without the CLI.
             # Falling back to the store's latest caused every app to be

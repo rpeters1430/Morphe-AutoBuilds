@@ -1,0 +1,9 @@
+{
+    "name": "Proton VPN",
+    "package": "ch.protonvpn.android",
+    "repo": "ProtonVPN/android-app",
+    "tag_from_version": true,
+    "asset_suffix": "-production-vanilla-direct-release.apk",
+    "arch": "universal",
+    "version": ""
+}

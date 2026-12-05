@@ -569,9 +569,12 @@ def get_download_link(version: str, app_name: str, config: dict, arch: str = Non
 
     # Match the exact requested version for each configured file type.
     # Never substitute a different release from a fallback listing.
+    version_codes = config.get("version_codes") or ()
     for c_type in type_order:
         for row in rows:
-            row_text = row.get_text()
+            row_text = row.get_text(" ", strip=True)
+            if version_codes and not any(re.search(rf"(?<!\d){code}(?!\d)", row_text) for code in version_codes):
+                continue
             if 'variant' in row_text.lower() and 'arch' in row_text.lower():
                 continue
             if _exact_version_in_text(row_text, version):

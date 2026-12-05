@@ -363,10 +363,10 @@ def run_build(app_name: str, source: str, arch: str = "universal", settings: dic
     logging.info(f"✅ Using patches: {patches.name}")
 
     download_methods = [
+        downloader.download_github,
         downloader.download_apkmirror,
         downloader.download_apkpure,
         downloader.download_aptoide,
-        downloader.download_github,
         downloader.download_uptodown,
         downloader.download_apkcombo,
         downloader.download_apkfab,
@@ -437,18 +437,19 @@ def run_build(app_name: str, source: str, arch: str = "universal", settings: dic
     if patch_args or extra_flags:
         logging.info(f"🧩 Patch selection: {' '.join([*extra_flags, *patch_args])}")
 
-    for attempt_idx, ver in enumerate(versions_to_try):
+    attempts = [(version, used_method)]
+    attempts.extend((version, method) for method in download_methods if method != used_method)
+    attempts.extend((ver, method) for ver in versions_to_try[1:] for method in download_methods)
+    last_patch_error = None
+    for attempt_idx, (ver, method) in enumerate(attempts):
         if attempt_idx > 0:
             logging.warning(
-                f"Retrying {app_name}/{source}/{arch} with compatible version {ver} due to patch failure..."
+                f"Retrying {app_name}/{source}/{arch} {ver} via {method.__name__}"
             )
-            # Cleanup any previous attempt artifacts.
-            try:
+            if input_apk is not None:
                 input_apk.unlink(missing_ok=True)
-            except Exception:
-                pass
 
-            input_apk, version, _ = used_method(
+            input_apk, version, _ = method(
                 app_name, str(cli), str(patches), arch,
                 override_version=ver, experimental=experimental, force=force,
                 supported_only=supported_only,
@@ -456,7 +457,12 @@ def run_build(app_name: str, source: str, arch: str = "universal", settings: dic
             if input_apk is None:
                 continue
             if not utils.ensure_signed_android_archive(input_apk, bundle=_is_bundle(input_apk)):
-                logging.warning(f"Re-downloaded archive for {ver} is unusable; trying next version")
+                logging.warning(f"Re-downloaded archive for {ver} is unusable; trying next provider")
+                continue
+            try:
+                apk_metadata.inspect_abis(input_apk, arch, allow_extra=True, bundle=_is_bundle(input_apk))
+            except (ValueError, OSError) as error:
+                logging.warning(f"Rejecting {method.__name__} input: {error}")
                 continue
             version = ver
 
@@ -532,9 +538,12 @@ def run_build(app_name: str, source: str, arch: str = "universal", settings: dic
                            [*patch_args, *force_args, *extra_flags, *bundle_args],
                            downloaded_version=version)
             except subprocess.CalledProcessError as e:
-                # A fingerprint mismatch is the app version's fault, not the
-                # bundle handling's: leave it to the older-version retry below.
-                if not native_bundle or _should_retry_with_older_version(getattr(e, "output", None)):
+                # Resource-table errors can come from the split merge. Try
+                # APKEditor for those before changing stock APKs.
+                output = (e.output or "").lower()
+                if not native_bundle or (
+                    _should_retry_with_older_version(output) and "rebuilding apk failed" not in output
+                ):
                     raise
                 logging.warning(
                     f"⚠️  {cli.name} could not patch the bundle directly; "
@@ -558,9 +567,10 @@ def run_build(app_name: str, source: str, arch: str = "universal", settings: dic
             input_apk.unlink(missing_ok=True)
             output_apk.unlink(missing_ok=True)
 
-            if attempt_idx < len(versions_to_try) - 1 and _should_retry_with_older_version(getattr(e, "output", None)):
-                continue
-            raise
+            if not _should_retry_with_older_version(e.output):
+                raise
+            last_patch_error = e
+            continue
 
         # Patch succeeded -> cleanup input and sign.
         cli_merged_apk.unlink(missing_ok=True)
@@ -637,7 +647,8 @@ def run_build(app_name: str, source: str, arch: str = "universal", settings: dic
         print(f"✅ APK built: {signed_apk.name}")
         return str(signed_apk)
 
-    # If we got here, every candidate version failed.
+    if last_patch_error is not None:
+        raise last_patch_error
     return None
 
 def _run_url() -> str:

@@ -14,6 +14,8 @@ from src import (
     github,
     apkcombo,
     apkfab,
+    apk_metadata,
+    patch_requirements,
 )
 
 # True when the last successful download_platform() picked a version the
@@ -21,10 +23,11 @@ from src import (
 # newest). Such builds follow the store, so the update planner has to watch
 # the store for new versions of them. Read by src/__main__.py.
 last_download_from_store = False
+_release_requirements: dict[Path, dict] = {}
 
 
 class UnknownPatchCompatibilityError(ValueError):
-    """The patch CLI couldn't say which app versions the patches support."""
+    """The configured patch release could not confirm app compatibility."""
 
 
 
@@ -82,10 +85,11 @@ def download_required(
             or ""
         ).lower()
 
+        first_download = len(downloaded_files)
         for asset in release["assets"]:
             asset_name = asset["name"]
             asset_url = asset["browser_download_url"]
-            if asset_name.endswith(".asc"):
+            if asset_name.endswith(".asc") or asset_name.lower() in {"patches-list.json", "patches.json"}:
                 continue
 
             # Keep the existing Morphe-specific asset filtering.
@@ -96,6 +100,26 @@ def download_required(
                     downloaded_files.append(download_resource(asset_url))
             else:
                 downloaded_files.append(download_resource(asset_url))
+
+        bundles = [
+            path for path in downloaded_files[first_download:]
+            if (path.suffix in {".mpp", ".rvp"} or
+                (path.suffix == ".jar" and "patches" in path.name.lower()))
+            and not utils.is_patch_side_file(path)
+        ]
+        for bundle in bundles:
+            _release_requirements.pop(bundle.resolve(), None)
+        metadata_url = patch_requirements.metadata_url(release, repo_info)
+        if metadata_url and len(bundles) == 1:
+            try:
+                with session.get(metadata_url, timeout=30) as response:
+                    if response.status_code == 404:
+                        continue
+                    response.raise_for_status()
+                    _release_requirements[bundles[0].resolve()] = response.json()
+                logging.info("Loaded upstream patch requirements from %s", metadata_url)
+            except (ValueError, OSError) as error:
+                logging.warning("Could not read upstream patch requirements from %s: %s", metadata_url, error)
 
     return downloaded_files, name
 
@@ -219,11 +243,22 @@ def download_platform(
         #   version (a stale mirror) or with supported_only, and with force it
         #   is tried first.
         pinned = (config.get("version") or "").strip()
-        supported: list[str] | None = None  # None: not asked (pinned/override)
-        if (override_version or pinned) and supported_only and not force:
-            supported = utils.get_supported_versions(
+        upstream = patch_requirements.targets(
+            _release_requirements.get(Path(patches).resolve(), {}), config["package"], experimental,
+        )
+        # The CLI can only list names. A matching release manifest also gives
+        # exact version codes and can supply targets the CLI could not list.
+        def compatible_versions():
+            cli_versions = utils.get_supported_versions(
                 config["package"], cli, patches, include_experimental=experimental
             )
+            if cli_versions is None and upstream:
+                return list(upstream)
+            return cli_versions
+
+        supported: list[str] | None = None  # None: not asked (pinned/override)
+        if (override_version or pinned) and supported_only and not force:
+            supported = compatible_versions()
             requested_version = override_version or pinned
             if supported is None:
                 raise UnknownPatchCompatibilityError(
@@ -246,9 +281,7 @@ def download_platform(
         elif pinned:
             candidates = [pinned]
         else:
-            compat = utils.get_supported_versions(
-                config["package"], cli, patches, include_experimental=experimental
-            )
+            compat = compatible_versions()
             if compat is None and not force:
                 raise UnknownPatchCompatibilityError(
                     f"Cannot determine patch-compatible versions for {app_name} "
@@ -280,12 +313,21 @@ def download_platform(
         for version in candidates:
             if not version:
                 continue
-            download_link = platform_module.get_download_link(version, app_name, config)
-            if not download_link:
-                last_error = ValueError(f"No download link found for {app_name} version {version}")
-                continue
+            codes = upstream.get(version, set()) if not force else set()
             try:
+                provider_config = config
+                if codes and platform == "apkmirror":
+                    provider_config = {**config, "version_codes": codes}
+                download_link = platform_module.get_download_link(version, app_name, provider_config)
+                if not download_link:
+                    raise ValueError(f"{platform}: no download link for {app_name} version {version}")
                 filepath = download_resource(download_link)
+                if codes:
+                    try:
+                        apk_metadata.check_input_version_code(filepath, config["package"], codes)
+                    except Exception:
+                        filepath.unlink(missing_ok=True)
+                        raise
                 last_download_from_store = supported is not None and version not in supported
                 if supported and version not in supported:
                     logging.warning(
@@ -296,12 +338,13 @@ def download_platform(
                 return filepath, version, candidates
             except Exception as e:
                 last_error = e
+                logging.info("%s: %s %s: %s", platform, app_name, version, e)
                 continue
 
         raise last_error or ValueError(f"No downloadable versions found for {app_name} on {platform}")
 
     except UnknownPatchCompatibilityError:
-        # Not a download error: every source would hit it, so fail the build.
+        # A patch compatibility error is separate from provider availability.
         raise
     except Exception as e:
         logging.error(f"Unexpected error: {e}")

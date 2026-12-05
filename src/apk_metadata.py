@@ -7,6 +7,7 @@ import hashlib
 import os
 import re
 import shutil
+import tempfile
 import subprocess
 import zipfile
 import logging
@@ -111,3 +112,25 @@ def parse_manifest_tree(output: str) -> dict:
         raise ValueError("APK binary manifest lacks required package, version or minimum Android attributes")
     return {"package": package, "version_name": version, "version_code": str(code),
             "min_sdk": minimum, "target_sdk": number("android:targetSdkVersion")}
+
+
+def check_input_version_code(apk: Path, package: str, codes: set[str]) -> None:
+    """Validate the actual stock APK against upstream's accepted build codes."""
+    if apk.suffix.lower() == ".apk":
+        metadata = read_manifest_metadata(apk)
+    else:
+        with zipfile.ZipFile(apk) as archive:
+            bases = [name for name in archive.namelist()
+                     if Path(name).name in {"base.apk", f"{package}.apk"}]
+            if len(bases) != 1:
+                raise ValueError("Cannot identify a unique base APK to check its version code")
+            with tempfile.TemporaryDirectory() as directory:
+                base = Path(directory, "base.apk")
+                with archive.open(bases[0]) as source, base.open("wb") as dest:
+                    shutil.copyfileobj(source, dest)
+                metadata = read_manifest_metadata(base)
+    if metadata["package"] != package or metadata["version_code"] not in codes:
+        raise ValueError(
+            f"Downloaded {metadata['package']} version code {metadata['version_code']}; "
+            f"upstream requires {package} version code {' or '.join(sorted(codes))}"
+        )
