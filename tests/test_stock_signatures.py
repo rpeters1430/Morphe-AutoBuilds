@@ -8,7 +8,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from bs4 import BeautifulSoup
-from src import apkmirror, trawl, utils
+from src import apkmirror, flaresolverr, trawl, utils
 
 
 def apk_bytes(v1=False):
@@ -82,6 +82,7 @@ class StockSignatureTests(unittest.TestCase):
         challenge = SimpleNamespace(status_code=403, text="Cloudflare", headers={})
         rendered = trawl.ScrapedResponse("url", b"app page", {"cf_clearance": "fixture"}, "Browser-UA")
         with patch.object(apkmirror, "_blocked_by_cloudflare", False), \
+                patch.object(apkmirror, "_trawl_failed", False), \
                 patch.object(apkmirror, "session") as session, \
                 patch.object(trawl, "fetch", return_value=rendered) as scrape:
             session.get.return_value = challenge
@@ -95,13 +96,60 @@ class StockSignatureTests(unittest.TestCase):
     def test_unresolved_challenge_stops_provider_requests(self):
         challenge = SimpleNamespace(status_code=403, text="Cloudflare", headers={})
         with patch.object(apkmirror, "_blocked_by_cloudflare", False), \
+                patch.object(apkmirror, "_trawl_failed", False), \
                 patch.object(apkmirror, "session") as session, \
-                patch.object(trawl, "fetch", return_value=None):
+                patch.object(trawl, "fetch", return_value=None), \
+                patch.object(flaresolverr, "solve", return_value=None):
             session.get.return_value = challenge
             for url in ("first", "next"):
                 with self.assertRaises(apkmirror.ApkMirrorBlocked):
                     apkmirror._cf_get(url)
             self.assertEqual(session.get.call_count, 1)
+
+    def test_flaresolverr_resolves_challenge_when_trawl_fails(self):
+        challenge = SimpleNamespace(status_code=403, text="Cloudflare", headers={})
+        solved = {"html": "<html>app page</html>", "cookies": {"cf_clearance": "fixture"},
+                  "user_agent": "Solver-UA", "url": "https://www.apkmirror.com/first", "status": 200}
+        with patch.object(apkmirror, "_blocked_by_cloudflare", False), \
+                patch.object(apkmirror, "_trawl_failed", False), \
+                patch.object(apkmirror, "session") as session, \
+                patch.object(trawl, "fetch", return_value=None) as scrape, \
+                patch.object(flaresolverr, "solve", return_value=solved) as solve:
+            session.get.return_value = challenge
+            first = apkmirror._cf_get("https://www.apkmirror.com/first")
+            second = apkmirror._cf_get("https://www.apkmirror.com/next")
+            self.assertEqual((first.status_code, first.content), (200, b"<html>app page</html>"))
+            self.assertEqual(second.status_code, 200)
+            # Trawl is tried once, then skipped for the rest of the job.
+            self.assertEqual(scrape.call_count, 1)
+            self.assertEqual(solve.call_count, 2)
+            session.cookies.set.assert_called_with("cf_clearance", "fixture", domain=".apkmirror.com")
+            session.headers.__setitem__.assert_called_with("User-Agent", "Solver-UA")
+            self.assertFalse(apkmirror._blocked_by_cloudflare)
+
+    def test_flaresolverr_keeps_real_page_status(self):
+        challenge = SimpleNamespace(status_code=403, text="Cloudflare", headers={})
+        solved = {"html": "<html>Page not found</html>", "cookies": {}, "user_agent": "",
+                  "url": "u", "status": 404}
+        with patch.object(apkmirror, "_blocked_by_cloudflare", False), \
+                patch.object(apkmirror, "_trawl_failed", True), \
+                patch.object(apkmirror, "session") as session, \
+                patch.object(flaresolverr, "solve", return_value=solved):
+            session.get.return_value = challenge
+            self.assertEqual(apkmirror._cf_get("u").status_code, 404)
+
+    def test_flaresolverr_still_challenged_page_counts_as_blocked(self):
+        challenge = SimpleNamespace(status_code=403, text="Cloudflare", headers={})
+        solved = {"html": "<title>Just a moment...</title>", "cookies": {}, "user_agent": "",
+                  "url": "u", "status": 200}
+        with patch.object(apkmirror, "_blocked_by_cloudflare", False), \
+                patch.object(apkmirror, "_trawl_failed", True), \
+                patch.object(apkmirror, "session") as session, \
+                patch.object(flaresolverr, "solve", return_value=solved):
+            session.get.return_value = challenge
+            with self.assertRaises(apkmirror.ApkMirrorBlocked):
+                apkmirror._cf_get("u")
+            self.assertTrue(apkmirror._blocked_by_cloudflare)
 
     def test_zero_padded_version_release_discovery(self):
         soup = BeautifulSoup('<a href="/apk/publisher/app/app-26-4-5-release/">26.4.5</a>', "html.parser")

@@ -88,6 +88,7 @@ def solve(url: str, timeout: int = 60) -> dict | None:
                 },
                 "user_agent": solution.get("userAgent", ""),
                 "url": solution.get("url", url),
+                "status": solution.get("status") or 200,
             }
     except Exception as e:
         logging.warning(f"FlareSolverr error for {url}: {e}")
