@@ -112,13 +112,14 @@ def download_required(
         metadata_url = patch_requirements.metadata_url(release, repo_info)
         if metadata_url and len(bundles) == 1:
             try:
-                with session.get(metadata_url, timeout=30) as response:
-                    if response.status_code == 404:
-                        continue
-                    response.raise_for_status()
-                    _release_requirements[bundles[0].resolve()] = response.json()
+                # curl_cffi responses are not context managers.
+                response = session.get(metadata_url, timeout=30)
+                if response.status_code == 404:
+                    continue
+                response.raise_for_status()
+                _release_requirements[bundles[0].resolve()] = response.json()
                 logging.info("Loaded upstream patch requirements from %s", metadata_url)
-            except (ValueError, OSError) as error:
+            except Exception as error:  # optional metadata; never fail the build
                 logging.warning("Could not read upstream patch requirements from %s: %s", metadata_url, error)
 
     return downloaded_files, name
@@ -131,9 +132,9 @@ def download_from_bundle(bundle_info: dict) -> tuple[list[Path], str]:
     logging.info(f"Downloading bundle from {bundle_url}")
     
     # Download the bundle JSON
-    with session.get(bundle_url) as res:
-        res.raise_for_status()
-        bundle_data = res.json()
+    res = session.get(bundle_url)
+    res.raise_for_status()
+    bundle_data = res.json()
     
     downloaded_files = []
     
