@@ -6,10 +6,11 @@
       "user": "MorpheApp",
       "repo": "morphe-cli",
       "tag": "latest"
-   },
+    },
     {
-      "user": "hoo-dles",
+      "provider": "codeberg",
+      "user": "hoodles",
       "repo": "morphe-patches",
-      "tag": "latest"
+      "tag": ""
     }
 ]
