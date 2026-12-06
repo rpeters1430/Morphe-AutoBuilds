@@ -69,7 +69,9 @@ def _via_flaresolverr(url):
     try:
         from src import flaresolverr
 
-        solved = flaresolverr.solve(url)
+        # A slow challenge can time out once (FlareSolverr answers HTTP 500)
+        # and solve on the next try (seen with threads in CI), so retry once.
+        solved = flaresolverr.solve(url) or flaresolverr.solve(url)
     except Exception as exc:
         logging.debug("APKMirror FlareSolverr fallback failed: %s", exc)
         return None
