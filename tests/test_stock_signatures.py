@@ -127,6 +127,19 @@ class StockSignatureTests(unittest.TestCase):
             session.headers.__setitem__.assert_called_with("User-Agent", "Solver-UA")
             self.assertFalse(apkmirror._blocked_by_cloudflare)
 
+    def test_flaresolverr_retries_once_after_a_failed_solve(self):
+        challenge = SimpleNamespace(status_code=403, text="Cloudflare", headers={})
+        solved = {"html": "<html>app page</html>", "cookies": {}, "user_agent": "",
+                  "url": "u", "status": 200}
+        with patch.object(apkmirror, "_blocked_by_cloudflare", False), \
+                patch.object(apkmirror, "_trawl_failed", True), \
+                patch.object(apkmirror, "session") as session, \
+                patch.object(flaresolverr, "solve", side_effect=[None, solved]) as solve:
+            session.get.return_value = challenge
+            self.assertEqual(apkmirror._cf_get("u").content, b"<html>app page</html>")
+            self.assertEqual(solve.call_count, 2)
+            self.assertFalse(apkmirror._blocked_by_cloudflare)
+
     def test_flaresolverr_keeps_real_page_status(self):
         challenge = SimpleNamespace(status_code=403, text="Cloudflare", headers={})
         solved = {"html": "<html>Page not found</html>", "cookies": {}, "user_agent": "",
